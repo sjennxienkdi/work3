@@ -8,11 +8,12 @@
 # - operator: 算子类型，支持 keyword（关键词匹配）与 regex（正则匹配）
 # - keywords / match_mode: keyword 算子配置，match_mode 支持 any / all
 # - pattern / patterns: regex 算子配置，支持单条或多条正则，自动提取字符偏移量
+# - exclude_patterns: 可选排除正则列表，命中模糊或否定表述时忽略误报并交由未命中分支/LLM兜底处理
 # - threshold: 可选数值比较配置（配合 regex 捕获组使用），支持 op: >, >=, <, <=, ==
 # - on_match: 命中（或满足阈值条件）时的判定状态 (pass / risk / manual_review)
 # - on_not_match: 未命中（或未超阈值）时的判定状态
 # - on_absent: 带 threshold 规则在全文完全未出现相关条款时的判定状态（默认同 on_not_match）
-# - llm_fallback: 关键词/正则未命中时，是否允许使用 LLM 兜底做语义判断
+# - llm_fallback: 传统规则未确定或未命中时，是否允许使用 LLM 兜底做语义判断
 
 rules:
   - id: rule_penalty_rate
@@ -33,15 +34,13 @@ rules:
 
   - id: rule_ip_ownership
     name: 是否约定知识产权归属
-    description: 检查合同是否明确约定了项目交付成果、软件著作权、专利或其他知识产权的归属方。
-    operator: keyword
-    keywords:
-      - "知识产权归属"
-      - "知识产权归"
-      - "知识产权均归"
-      - "著作权归"
-      - "专利权归"
-    match_mode: any
+    description: 检查合同是否明确约定了项目交付成果、软件著作权、专利或其他知识产权的具体归属方（仅出现“知识产权归属”标题或“另行协商”等模糊表述不视为已明确约定）。
+    operator: regex
+    patterns:
+      - "(?:知识产权|著作权|专利权|商标权)[^。；，,\\n]{0,12}?(?:均?归属?于?|归)(?:甲方|乙方|委托方|受托方|采购方|服务方|发包方|承包方|买方|卖方|需方|供方|双方共有|双方共同所有|各自所有|开发方|客户方)"
+      - "(?:甲方|乙方|委托方|受托方|采购方|服务方|发包方|承包方|买方|卖方|需方|供方)[^。；，,\\n]{0,10}?(?:独家|单独|共同)?(?:享有|拥有|持有)[^。；，,\\n]{0,12}?(?:知识产权|著作权|专利权)"
+    exclude_patterns:
+      - "(?:知识产权|著作权|专利权|商标权)[^。；\\n]{0,25}?(?:另行协商|另行约定|另行确定|另行沟通|友好沟通|后续协商|待定)"
     on_match: pass
     on_not_match: manual_review
     llm_fallback: true

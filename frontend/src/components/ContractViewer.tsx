@@ -4,6 +4,7 @@ import type { ReviewItem } from '../types'
 import { STATUS_LABEL } from '../types'
 import {
   buildHighlightedSegments,
+  codePointLength,
   formatOffset,
   pickDominantHighlight,
 } from '../utils/highlight'
@@ -53,6 +54,7 @@ export function ContractViewer({
   const registeredAnchors = new Set<string>()
 
   const totalEvidences = items.reduce((sum, item) => sum + item.evidences.length, 0)
+  const charCount = useMemo(() => codePointLength(content), [content])
 
   return (
     <section className="panel viewer-panel">
@@ -62,7 +64,7 @@ export function ContractViewer({
           <div>
             <h2 className="panel-title">{filename}</h2>
             <p className="panel-subtitle">
-              审查编号 <code>{reviewId}</code> · 正文 {content.length} 字 · 原文证据 {totalEvidences} 处
+              审查编号 <code>{reviewId}</code> · 正文 {charCount} 字 · 原文证据 {totalEvidences} 处
             </p>
           </div>
         </div>

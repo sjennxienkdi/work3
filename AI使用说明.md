@@ -48,9 +48,14 @@
    - **问题**：Windows 上传的 `.txt` 文件常含 `\r\n` 或采用 GBK 编码，直接匹配会导致前后端字符偏移错位；在实测 Windows PowerShell 5.1 `Invoke-RestMethod` 调用接口时，FastAPI 默认返回的 `application/json` 未显式附带 `charset=utf-8`，导致中文被按 Latin-1 误解码；下载中文名报告时 HTTP `Content-Disposition` 也会因非 ASCII 字符触发编码异常。
    - **修正**：后端在进入规则引擎前统一将 `\r\n` / `\r` 规范化为 `\n` 并自动探测 UTF-8 / GB18030 / GBK 编码；在 `backend/app/main.py` 新增 HTTP 中间件为 JSON 响应显式补全 `charset=utf-8`；报告响应头采用 RFC 5987 `filename*=UTF-8''...` 编码。
 
-5. **LLM 兜底算子的防幻觉校验与安全降级**
-   - **问题**：大模型可能返回非标准 JSON、超时失败，或编造合同中并不存在的“原文引用”。
-   - **修正**：在 `backend/app/llm_fallback.py` 和 `rule_engine.py` 中对 LLM 输出做容错解析与降级兜底；对其返回的 `quote` 强制执行 `content.find(quote)` 校验，只有真实存在于合同正文中的片段才生成高亮偏移，并统一强制标注 **`AI判断，需人工复核`**。
+5. **LLM 兜底算子的异步非阻塞改造、防幻觉校验与总超时预算**
+   - **问题**：初版 LLM 兜底采用同步 `httpx.Client` 在异步 FastAPI 路由中顺序执行，多条兜底规则叠加可能阻塞事件循环并逼近 Nginx 60s 超时；同时大模型可能编造合同中不存在的原文引用。
+   - **修正**：在 `backend/app/llm_fallback.py` 和 `rule_engine.py` 中升级为原生异步 `httpx.AsyncClient` + `asyncio.wait` 并发执行，并增加整次审查总超时预算（`LLM_TOTAL_TIMEOUT=35s`），单条超时即安全取消并降级，同时保留已完成规则的 AI 判定；对 `quote` 强制执行 `content.find(quote)` 防幻觉校验并统一标注 **`AI判断，需人工复核`**。
+
+6. **代码审查发现的 3 个深层业务与兼容边界（P1/P2 回归修复）**
+   - **知识产权模糊条款误判通过**：初版关键词规则将“知识产权归属由双方另行协商确定”误判为通过并跳过 LLM 兜底。修正为“明确归属方正则 + 通用配置级 `exclude_patterns` 句子排除”，确保模糊条款稳定落入 `manual_review` 并可触发 LLM 语义兜底。
+   - **含 emoji / 扩展汉字时的前后端偏移单位不一致**：Python 按 Unicode 码点索引，JS `slice` 按 UTF-16 码元索引，导致 emoji 后的高亮错位。修正为前端 `highlight.ts` 使用 `Array.from(content)` 按 Unicode 码点切分，同时后端补充输出 `utf16_start` / `utf16_end`。
+   - **DOCX 表格条款漏提**：初版仅遍历 `doc.paragraphs`，遗漏了合同常见表格（如付款计划表）中的条款。修正为按文档 XML 原始顺序递归提取段落、表格及嵌套子表格，并对合并单元格按 `_tc` 去重。
 
 ---
 
@@ -58,15 +63,17 @@
 
 通过以下三层自动化与端到端验证，确保每一项需求均真实可运行，而非“看起来像能跑”：
 
-1. **自动化单元测试与接口测试（`backend/tests/test_contract_review.py`）**
-   - 运行 `pytest -v` 全部 7 组核心测试通过：
+1. **自动化单元测试与接口测试（`backend/tests/test_contract_review.py` & `frontend/tests/highlight.test.ts`）**
+   - 运行后端 `pytest -v` 全部 **11 组核心测试**通过：
      - 验证 `sample_pass.txt` 严格 4 条全通过、`sample_risk.txt` 严格命中 2 处风险；
-     - 对每一条命中证据执行**强断言** `content[ev["start"]:ev["end"]] == ev["text"]`，验证字符偏移 100% 精确；
+     - 回归验证“知识产权归属由双方另行协商确定”等模糊条款不被误判为通过，并在开启 LLM 时正确触发兜底；
+     - 对每一条命中证据执行**强断言**，同时校验 Unicode 码点偏移 `content[start:end] == text` 与 UTF-16 偏移（覆盖含 `📌`、`𠮷` 等非 BMP 扩展字符场景）；
+     - 动态构造含表格、合并单元格与嵌套子表格的真实 `.docx` 文件上传，验证表格内付款期限与违约金条款均被准确提取且无重复；
+     - 验证多条异步 LLM 兜底并发执行且审查期间 `/health` 零阻塞，同时验证超出整次审查总超时预算时已完成项保留、超时项安全降级；
      - 覆盖违约金阈值边界值：`30%`（通过）、`30.5%`（风险）、缺失违约金条款（需人工确认）、同合同存在 `10%` 与 `35%` 两处违约金（判风险）；
      - 验证**零代码扩展**：在测试中动态向临时 `rules.yaml` 追加第 5 条“保密条款”规则，不重启应用直接发起 `POST /review`，断言新规则立即命中；
-     - 验证 GBK 中文编码文件上传解码；
-     - 验证连续两次人工修改后重开 SQLite 数据库文件仍能完整读出审计日志，并校验导出的 Markdown 与 JSON 报告均包含完整审计段；
-     - 验证 LLM 兜底触发时正确标记 `ai_assisted=True`、`ai_badge="AI判断，需人工复核"` 且引用原文偏移准确。
+     - 验证 GBK 中文编码文件上传解码、连续两次人工修改后重开 SQLite 数据库持久化及 Markdown/JSON 报告审计段一致性。
+   - 运行前端 `npm test`（`node --test tests/highlight.test.ts`），验证含 emoji 与生僻扩展汉字的原文切分与后端码点偏移 100% 对齐。
 
 2. **前端静态类型检查与生产构建验证**
    - 运行 `npm run build`（`tsc -b && vite build`），确保在 TypeScript `strict: true` 模式下零类型错误、零未使用变量，并成功产出生产静态资源。

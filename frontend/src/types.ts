@@ -6,6 +6,8 @@ export interface Evidence {
   evidence_id: string
   start: number
   end: number
+  utf16_start?: number | null
+  utf16_end?: number | null
   text: string
   snippet: string
   matched_by: string

@@ -6,7 +6,12 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
+import anyio
 from docx import Document
+from docx.oxml.table import CT_Tbl
+from docx.oxml.text.paragraph import CT_P
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -41,13 +46,58 @@ def _resolve_samples_dir() -> Path:
     return PROJECT_ROOT / "samples"
 
 
+def _extract_table_lines(table: Table) -> list[str]:
+    """提取 DOCX 表格中的全部条款文本，支持合并单元格去重及单元格内嵌表格。"""
+    lines: list[str] = []
+    seen_row_tcs: set[int] = set()
+
+    for row in table.rows:
+        row_cells_text: list[str] = []
+        nested_lines: list[str] = []
+        row_local_tcs: set[int] = set()
+
+        for cell in row.cells:
+            tc_id = id(cell._tc)
+            if tc_id in row_local_tcs or tc_id in seen_row_tcs:
+                continue
+            row_local_tcs.add(tc_id)
+            seen_row_tcs.add(tc_id)
+
+            para_parts = [p.text.strip() for p in cell.paragraphs if p.text.strip()]
+            if para_parts:
+                row_cells_text.append(" ".join(para_parts))
+
+            for nested_table in cell.tables:
+                nested_lines.extend(_extract_table_lines(nested_table))
+
+        if row_cells_text:
+            lines.append(" | ".join(row_cells_text))
+        lines.extend(nested_lines)
+
+    return lines
+
+
+def _extract_docx_text(raw_bytes: bytes) -> str:
+    """按文档真实阅读顺序提取 DOCX 正文段落与所有表格内容。"""
+    doc = Document(io.BytesIO(raw_bytes))
+    blocks: list[str] = []
+
+    for child in doc.element.body.iterchildren():
+        if isinstance(child, CT_P):
+            text = Paragraph(child, doc).text.strip()
+            if text:
+                blocks.append(text)
+        elif isinstance(child, CT_Tbl):
+            blocks.extend(_extract_table_lines(Table(child, doc)))
+
+    return "\n".join(blocks)
+
+
 def _decode_contract_bytes(filename: str, raw_bytes: bytes) -> str:
     lower_name = filename.lower()
     if lower_name.endswith(".docx"):
         try:
-            doc = Document(io.BytesIO(raw_bytes))
-            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-            return "\n".join(paragraphs)
+            return _extract_docx_text(raw_bytes)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"DOCX 文件解析失败: {exc}") from exc
 
@@ -98,8 +148,8 @@ def create_app(
 
     app = FastAPI(
         title="合同初审工具 API (ContractLens)",
-        version="1.0.0",
-        description="基于配置驱动规则引擎、精准偏移定位、SQLite 审计日志与可选 LLM 兜底的合同初审后端服务。",
+        version="1.1.0",
+        description="基于配置驱动规则引擎、精准偏移定位、SQLite 审计日志与异步可降级 LLM 兜底的合同初审后端服务。",
     )
 
     app.add_middleware(
@@ -176,7 +226,9 @@ def create_app(
             if isinstance(uploaded, UploadFile):
                 filename = uploaded.filename or filename
                 raw_bytes = await uploaded.read()
-                contract_text = _decode_contract_bytes(filename, raw_bytes)
+                contract_text = await anyio.to_thread.run_sync(
+                    _decode_contract_bytes, filename, raw_bytes
+                )
             else:
                 filename = str(form.get("filename") or filename)
                 contract_text = str(form.get("content") or "")
@@ -198,12 +250,13 @@ def create_app(
 
         # 统一换行符，确保前后端字符偏移量完全一致
         normalized_text = contract_text.replace("\r\n", "\n").replace("\r", "\n")
-        items = engine.evaluate(normalized_text, use_llm=use_llm)
-        return database.create_review(
-            filename=filename,
-            content=normalized_text,
-            items=items,
-            use_llm=use_llm,
+        items = await engine.aevaluate(normalized_text, use_llm=use_llm)
+        return await anyio.to_thread.run_sync(
+            database.create_review,
+            filename,
+            normalized_text,
+            items,
+            use_llm,
         )
 
     @router.get("/reviews")

@@ -22,8 +22,14 @@ STATUS_LABELS: dict[str, str] = {
 
 class Evidence(BaseModel):
     evidence_id: str
-    start: int = Field(..., ge=0, description="命中文本在原文中的起始字符偏移量（含）")
-    end: int = Field(..., ge=0, description="命中文本在原文中的结束字符偏移量（不含）")
+    start: int = Field(..., ge=0, description="命中文本在原文中的起始 Unicode 码点偏移量（含）")
+    end: int = Field(..., ge=0, description="命中文本在原文中的结束 Unicode 码点偏移量（不含）")
+    utf16_start: Optional[int] = Field(
+        default=None, ge=0, description="命中文本在原文中的起始 UTF-16 码元偏移量（含，兼容 JS slice）"
+    )
+    utf16_end: Optional[int] = Field(
+        default=None, ge=0, description="命中文本在原文中的结束 UTF-16 码元偏移量（不含，兼容 JS slice）"
+    )
     text: str = Field(..., description="命中的原文片段")
     snippet: str = Field(..., description="带前后上下文的摘要片段")
     matched_by: str = Field(..., description="触发命中的关键词、正则或AI引用")
@@ -39,6 +45,7 @@ class RuleDefinition(BaseModel):
     match_mode: Literal["any", "all"] = "any"
     pattern: Optional[str] = None
     patterns: list[str] = Field(default_factory=list)
+    exclude_patterns: list[str] = Field(default_factory=list)
     threshold: Optional[dict[str, Any]] = None
     on_match: ReviewStatus = ReviewStatus.RISK
     on_not_match: ReviewStatus = ReviewStatus.PASS
