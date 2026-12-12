@@ -1,0 +1,73 @@
+# 合同初审规则清单配置
+# 支持热加载：新增、修改或停用规则无需改动任何代码，保存后下一次审查自动生效。
+#
+# 字段说明：
+# - id: 规则唯一标识
+# - name: 规则名称
+# - description: 规则说明
+# - operator: 算子类型，支持 keyword（关键词匹配）与 regex（正则匹配）
+# - keywords / match_mode: keyword 算子配置，match_mode 支持 any / all
+# - pattern / patterns: regex 算子配置，支持单条或多条正则，自动提取字符偏移量
+# - threshold: 可选数值比较配置（配合 regex 捕获组使用），支持 op: >, >=, <, <=, ==
+# - on_match: 命中（或满足阈值条件）时的判定状态 (pass / risk / manual_review)
+# - on_not_match: 未命中（或未超阈值）时的判定状态
+# - on_absent: 带 threshold 规则在全文完全未出现相关条款时的判定状态（默认同 on_not_match）
+# - llm_fallback: 关键词/正则未命中时，是否允许使用 LLM 兜底做语义判断
+
+rules:
+  - id: rule_penalty_rate
+    name: 违约金比例是否超过30%
+    description: 检查合同中约定的违约金比例是否高于30%的法定参考上限。超过30%标记为风险，未超过标记为通过，未提及则需人工确认。
+    operator: regex
+    patterns:
+      - "违约金[^。；，,\\n]{0,25}?(\\d+(?:\\.\\d+)?)\\s*%"
+      - "(\\d+(?:\\.\\d+)?)\\s*%[^。；，,\\n]{0,15}?违约金"
+    threshold:
+      group: 1
+      op: ">"
+      value: 30
+    on_match: risk
+    on_not_match: pass
+    on_absent: manual_review
+    llm_fallback: true
+
+  - id: rule_ip_ownership
+    name: 是否约定知识产权归属
+    description: 检查合同是否明确约定了项目交付成果、软件著作权、专利或其他知识产权的归属方。
+    operator: keyword
+    keywords:
+      - "知识产权归属"
+      - "知识产权归"
+      - "知识产权均归"
+      - "著作权归"
+      - "专利权归"
+    match_mode: any
+    on_match: pass
+    on_not_match: manual_review
+    llm_fallback: true
+
+  - id: rule_payment_term
+    name: 是否有明确付款期限
+    description: 检查合同是否明确约定了付款/支付/结算的具体天数、工作日或截止日期，避免无限期拖欠款项。
+    operator: regex
+    patterns:
+      - "(?:付款|支付|结算)[^。；\\n]{0,30}?(?:\\d+\\s*(?:个工作日|个自然日|工作日|自然日|日|天|个月)内|\\d{4}年\\d{1,2}月\\d{1,2}日(?:前|之前)?)"
+      - "(?:\\d+\\s*(?:个工作日|个自然日|工作日|自然日|日|天|个月)内|\\d{4}年\\d{1,2}月\\d{1,2}日(?:前|之前)?)[^。；\\n]{0,20}?(?:付款|支付|结算)"
+    on_match: pass
+    on_not_match: risk
+    llm_fallback: true
+
+  - id: rule_unilateral_termination
+    name: 是否存在霸王单方解约条款
+    description: 排查“随时单方终止”“无条件解除”“不承担任何违约责任”“最终解释权归甲方”等明显失衡的霸王条款。
+    operator: keyword
+    keywords:
+      - "随时单方终止"
+      - "无条件解除"
+      - "单方无条件终止"
+      - "不承担任何违约责任"
+      - "最终解释权归甲方"
+    match_mode: any
+    on_match: risk
+    on_not_match: pass
+    llm_fallback: false
