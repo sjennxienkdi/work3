@@ -9,7 +9,7 @@ from typing import Callable, Optional
 import yaml
 
 from .llm_fallback import AI_BADGE_TEXT, LLMFallbackJudge, LLMJudgeResult
-from .models import Evidence, ReviewItem, ReviewStatus, RuleDefinition
+from .models import Evidence, LLMConfigOverride, ReviewItem, ReviewStatus, RuleDefinition
 
 COMPARATORS: dict[str, Callable[[float, float], bool]] = {
     ">": op_module.gt,
@@ -127,7 +127,12 @@ class RuleEngine:
             len(item.evidences) == 0 or item.current_status == ReviewStatus.MANUAL_REVIEW
         )
 
-    def evaluate(self, content: str, use_llm: bool = False) -> list[ReviewItem]:
+    def evaluate(
+        self,
+        content: str,
+        use_llm: bool = False,
+        llm_config: Optional[LLMConfigOverride] = None,
+    ) -> list[ReviewItem]:
         """同步评估入口。"""
         rules = self.load_rules()
         utf16_map = build_utf16_offset_map(content)
@@ -136,12 +141,13 @@ class RuleEngine:
         if not use_llm:
             return results
 
-        judge = self._llm_judge or LLMFallbackJudge()
+        base_judge = self._llm_judge or LLMFallbackJudge()
+        judge = base_judge.with_override(llm_config)
         for idx, (rule, item) in enumerate(zip(rules, results)):
             if not self._should_trigger_llm(rule, item):
                 continue
             if not judge.is_configured:
-                item.reason = f"{item.reason}（已开启 LLM 兜底但未配置 LLM_API_KEY，已安全降级为规则默认结论）"
+                item.reason = f"{item.reason}（已开启 LLM 兜底但未配置 API Key，请在前端“LLM 配置”或服务端环境变量中设置）"
                 continue
             llm_result = judge.judge(rule, content)
             if llm_result is not None:
@@ -154,6 +160,7 @@ class RuleEngine:
         content: str,
         use_llm: bool = False,
         total_llm_timeout: Optional[float] = None,
+        llm_config: Optional[LLMConfigOverride] = None,
     ) -> list[ReviewItem]:
         """异步评估入口：所有待 LLM 兜底规则并发执行，并受整次审查总超时预算保护，不阻塞事件循环。"""
         rules = self.load_rules()
@@ -163,7 +170,8 @@ class RuleEngine:
         if not use_llm:
             return results
 
-        judge = self._llm_judge or LLMFallbackJudge()
+        base_judge = self._llm_judge or LLMFallbackJudge()
+        judge = base_judge.with_override(llm_config)
         pending_indices = [
             idx
             for idx, (rule, item) in enumerate(zip(rules, results))
@@ -175,7 +183,7 @@ class RuleEngine:
         if not judge.is_configured:
             for idx in pending_indices:
                 results[idx].reason = (
-                    f"{results[idx].reason}（已开启 LLM 兜底但未配置 LLM_API_KEY，已安全降级为规则默认结论）"
+                    f"{results[idx].reason}（已开启 LLM 兜底但未配置 API Key，请在前端“LLM 配置”或服务端环境变量中设置）"
                 )
             return results
 

@@ -96,6 +96,27 @@ export interface HealthStatus {
   rules_count: number
   llm_configured: boolean
   llm_mock_mode: boolean
+  llm_default_base_url?: string
+  llm_default_model?: string
+  llm_default_timeout?: number
+  llm_default_total_timeout?: number
+}
+
+export interface LLMConfig {
+  api_key?: string
+  base_url?: string
+  model?: string
+  timeout?: number
+  total_timeout?: number
+  mock_mode?: boolean
+}
+
+export interface LLMTestResult {
+  ok: boolean
+  mode: 'live' | 'mock' | 'unconfigured'
+  model: string
+  latency_ms?: number | null
+  message: string
 }
 
 export const STATUS_LABEL: Record<ReviewStatus, string> = {

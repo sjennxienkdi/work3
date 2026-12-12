@@ -97,12 +97,24 @@ curl -X POST http://localhost:8000/report \
 
 ## 四、可选：启用 LLM 语义兜底算子
 
+### 方式 1：直接在前端页面配置（推荐，无需重启）
+
+点击页面右上角 **`LLM 兜底` 旁的 `配置` 按钮**即可打开配置弹窗：
+- 支持一键填入 **DeepSeek / OpenAI / 通义千问 / 硅基流动 / 本地 Ollama** 预设；
+- 支持填写自定义 `Base URL`、`API Key`、`Model` 与单条/总超时，并点击 **`测试连通性`** 实时验证；
+- 支持直接勾选 **`离线 Mock 演示模式`**，无需 API Key 即可体验“AI判断，需人工复核”全链路交互；
+- `API Key` 仅保存在当前浏览器本地 `localStorage`，绝不写入后端 SQLite 数据库或导出报告。
+
+### 方式 2：通过服务端环境变量配置（默认兜底）
+
 在启动后端前设置环境变量（或在项目根目录创建 `.env`）：
 
 ```env
 LLM_API_KEY=sk-your-key
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-4o-mini
+LLM_TIMEOUT=20
+LLM_TOTAL_TIMEOUT=35
 ```
 
-若无外网或暂不配置 API Key，可设置 `LLM_MOCK_MODE=true` 启动离线演示模式，体验传统规则未命中时触发“AI判断，需人工复核”的完整交互链路。
+若无外网或暂不配置 API Key，可设置 `LLM_MOCK_MODE=true` 启动离线演示模式。

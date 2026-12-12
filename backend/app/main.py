@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -21,6 +22,8 @@ from .database import ReviewDatabase
 from .llm_fallback import LLMFallbackJudge
 from .models import (
     AuditLogEntry,
+    LLMConfigOverride,
+    LLMTestResponse,
     ReportRequest,
     ReviewJsonRequest,
     ReviewRecord,
@@ -178,7 +181,20 @@ def create_app(
             "rules_count": len(engine.get_rules()),
             "llm_configured": judge.is_configured,
             "llm_mock_mode": judge.mock_mode,
+            "llm_default_base_url": judge.base_url,
+            "llm_default_model": judge.model,
+            "llm_default_timeout": judge.timeout,
+            "llm_default_total_timeout": judge.total_timeout,
         }
+
+    @router.post("/llm/test", response_model=LLMTestResponse)
+    async def test_llm_connection(payload: LLMConfigOverride) -> LLMTestResponse:
+        base_judge = llm_judge or LLMFallbackJudge()
+        try:
+            effective = base_judge.with_override(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await effective.test_connection()
 
     @router.get("/rules", response_model=list[RuleDefinition])
     def list_rules() -> list[RuleDefinition]:
@@ -218,10 +234,18 @@ def create_app(
         filename = "contract.txt"
         contract_text = ""
         use_llm = False
+        llm_config: Optional[LLMConfigOverride] = None
 
         if "multipart/form-data" in content_type:
             form = await request.form()
             use_llm = _parse_bool(form.get("use_llm"), default=False)
+            raw_llm_cfg = form.get("llm_config")
+            if raw_llm_cfg and isinstance(raw_llm_cfg, str) and raw_llm_cfg.strip():
+                try:
+                    llm_config = LLMConfigOverride(**json.loads(raw_llm_cfg))
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"llm_config 参数格式无效: {exc}") from exc
+
             uploaded = form.get("file")
             if isinstance(uploaded, UploadFile):
                 filename = uploaded.filename or filename
@@ -244,13 +268,21 @@ def create_app(
             filename = parsed.filename
             contract_text = parsed.content
             use_llm = parsed.use_llm
+            llm_config = parsed.llm_config
 
         if not contract_text.strip():
             raise HTTPException(status_code=400, detail="合同文本不能为空。")
 
         # 统一换行符，确保前后端字符偏移量完全一致
         normalized_text = contract_text.replace("\r\n", "\n").replace("\r", "\n")
-        items = await engine.aevaluate(normalized_text, use_llm=use_llm)
+        try:
+            items = await engine.aevaluate(
+                normalized_text,
+                use_llm=use_llm,
+                llm_config=llm_config,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return await anyio.to_thread.run_sync(
             database.create_review,
             filename,

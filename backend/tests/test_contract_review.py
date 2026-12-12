@@ -525,3 +525,55 @@ def test_llm_fallback_marks_ai_badge_and_verifies_quote_offset(tmp_path: Path):
     ev = ip_item["evidences"][0]
     assert data["content"][ev["start"] : ev["end"]] == "另行友好沟通确定"
     _assert_evidences_match_offsets(data["content"], data["items"])
+
+
+def test_frontend_llm_config_override_and_connection_test(test_env):
+    """验证前端透传 llm_config（JSON 与 multipart 两种方式）及 /llm/test 连通性校验，且绝不落盘/回显 API Key。"""
+    client, _, _ = test_env
+
+    # 1. /llm/test 离线 Mock 模式测试
+    mock_test = client.post("/llm/test", json={"mock_mode": True})
+    assert mock_test.status_code == 200
+    assert mock_test.json()["ok"] is True
+    assert mock_test.json()["mode"] == "mock"
+
+    # 2. /llm/test 非法 Base URL 应返回 400
+    bad_url = client.post(
+        "/llm/test",
+        json={"api_key": "sk-secret-test", "base_url": "ftp://invalid.example/v1", "mock_mode": False},
+    )
+    assert bad_url.status_code == 400
+
+    # 3. 通过 JSON 请求透传前端配置的 mock_mode=True，无需服务端环境变量即可触发 AI 兜底
+    sample_text = (SAMPLES_DIR / "sample_risk.txt").read_text(encoding="utf-8")
+    resp_json = client.post(
+        "/review",
+        json={
+            "filename": "sample_risk.txt",
+            "content": sample_text,
+            "use_llm": True,
+            "llm_config": {"mock_mode": True, "api_key": "sk-never-persist-12345"},
+        },
+    )
+    assert resp_json.status_code == 200
+    data = resp_json.json()
+    ip_item = {i["rule_id"]: i for i in data["items"]}["rule_ip_ownership"]
+    assert ip_item["ai_assisted"] is True
+    assert ip_item["ai_badge"] == AI_BADGE_TEXT
+    assert "sk-never-persist-12345" not in resp_json.text
+
+    # 导出报告中也绝不包含前端透传的 API Key
+    md_report = client.post("/report", json={"review_id": data["review_id"], "format": "markdown"})
+    assert md_report.status_code == 200
+    assert "sk-never-persist-12345" not in md_report.text
+
+    # 4. 通过 multipart 文件上传透传 llm_config
+    resp_file = client.post(
+        "/review",
+        data={"use_llm": "true", "llm_config": '{"mock_mode": true}'},
+        files={"file": ("sample_risk.txt", sample_text.encode("utf-8"), "text/plain")},
+    )
+    assert resp_file.status_code == 200
+    ip_file = {i["rule_id"]: i for i in resp_file.json()["items"]}["rule_ip_ownership"]
+    assert ip_file["ai_assisted"] is True
+

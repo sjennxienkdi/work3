@@ -12,6 +12,7 @@ import {
   ListChecks,
   RefreshCw,
   Scale,
+  Settings,
   ShieldAlert,
   Sparkles,
   Upload,
@@ -29,15 +30,30 @@ import {
 } from './api'
 import { AuditLogPanel } from './components/AuditLogPanel'
 import { ContractViewer } from './components/ContractViewer'
+import { LLMConfigModal } from './components/LLMConfigModal'
 import { RuleCardList } from './components/RuleCardList'
 import type {
   HealthStatus,
+  LLMConfig,
   ManualDecision,
   ReviewRecord,
   ReviewStatus,
   RuleDefinition,
 } from './types'
 import { STATUS_LABEL } from './types'
+
+const LLM_STORAGE_KEY = 'contractlens_llm_config_v1'
+
+function loadStoredLlmConfig(): LLMConfig | null {
+  try {
+    const raw = window.localStorage.getItem(LLM_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as LLMConfig
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
 
 type StatusFilter = 'all' | ReviewStatus
 type RightTab = 'rules' | 'audit'
@@ -54,7 +70,12 @@ export default function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [rules, setRules] = useState<RuleDefinition[]>([])
   const [reviewer, setReviewer] = useState<string>('法务-张三')
-  const [useLlm, setUseLlm] = useState<boolean>(false)
+  const [llmConfig, setLlmConfig] = useState<LLMConfig | null>(() => loadStoredLlmConfig())
+  const [useLlm, setUseLlm] = useState<boolean>(() => {
+    const saved = loadStoredLlmConfig()
+    return Boolean(saved?.mock_mode || saved?.api_key)
+  })
+  const [llmModalOpen, setLlmModalOpen] = useState<boolean>(false)
 
   const [review, setReview] = useState<ReviewRecord | null>(null)
   const [loading, setLoading] = useState<boolean>(false)
@@ -133,7 +154,7 @@ export default function App() {
       setLoading(true)
       setLoadingLabel(`正在审查《${file.name}》...`)
       try {
-        const rec = await submitFileReview(file, useLlm)
+        const rec = await submitFileReview(file, useLlm, llmConfig)
         applyNewReview(rec)
         void loadMeta()
         showToast(`审查完成：共检查 ${rec.summary.total} 条规则，发现 ${rec.summary.risk_count} 处风险`)
@@ -144,7 +165,7 @@ export default function App() {
         setLoadingLabel('')
       }
     },
-    [applyNewReview, loadMeta, showToast, useLlm],
+    [applyNewReview, llmConfig, loadMeta, showToast, useLlm],
   )
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -170,7 +191,7 @@ export default function App() {
     setLoadingLabel(sampleId === 'sample_pass' ? '正在载入合规样例并审查...' : '正在载入风险样例并审查...')
     try {
       const sample = await fetchSampleDetail(sampleId)
-      const rec = await submitTextReview(sample.filename, sample.content, useLlm)
+      const rec = await submitTextReview(sample.filename, sample.content, useLlm, llmConfig)
       applyNewReview(rec)
       void loadMeta()
       showToast(`已审查 ${sample.filename}（风险 ${rec.summary.risk_count} / 通过 ${rec.summary.pass_count}）`)
@@ -192,7 +213,12 @@ export default function App() {
     setLoading(true)
     setLoadingLabel('正在执行合同规则审查...')
     try {
-      const rec = await submitTextReview(pasteFilename.trim() || '粘贴合同.txt', pasteText, useLlm)
+      const rec = await submitTextReview(
+        pasteFilename.trim() || '粘贴合同.txt',
+        pasteText,
+        useLlm,
+        llmConfig,
+      )
       applyNewReview(rec)
       void loadMeta()
       showToast(`审查完成：共检查 ${rec.summary.total} 条规则`)
@@ -208,9 +234,9 @@ export default function App() {
     if (!review) return
     setErrorMsg(null)
     setLoading(true)
-    setLoadingLabel('正在按最新规则配置重新审查...')
+    setLoadingLabel('正在按最新规则与配置重新审查...')
     try {
-      const rec = await submitTextReview(review.filename, review.content, useLlm)
+      const rec = await submitTextReview(review.filename, review.content, useLlm, llmConfig)
       applyNewReview(rec)
       void loadMeta()
       showToast(`已按最新规则清单（${rec.summary.total} 条）重新审查`)
@@ -220,6 +246,42 @@ export default function App() {
       setLoading(false)
       setLoadingLabel('')
     }
+  }
+
+  const isMockActive = Boolean(
+    llmConfig?.mock_mode || (!llmConfig && health?.llm_mock_mode),
+  )
+  const isLlmReady = Boolean(
+    llmConfig?.mock_mode || llmConfig?.api_key || health?.llm_configured,
+  )
+
+  const handleSaveLlmConfig = (next: LLMConfig) => {
+    setLlmConfig(next)
+    setUseLlm(true)
+    setLlmModalOpen(false)
+    try {
+      window.localStorage.setItem(LLM_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      // ignore storage quota errors
+    }
+    const modeDesc = next.mock_mode
+      ? '离线 Mock 演示模式'
+      : `${next.model || '自定义模型'}`
+    showToast(`LLM 配置已保存并启用（${modeDesc}），载入合同或点击“按当前规则重审”即可生效`)
+  }
+
+  const handleClearLlmConfig = () => {
+    setLlmConfig(null)
+    setLlmModalOpen(false)
+    try {
+      window.localStorage.removeItem(LLM_STORAGE_KEY)
+    } catch {
+      // ignore
+    }
+    if (!health?.llm_configured) {
+      setUseLlm(false)
+    }
+    showToast('已清空浏览器本地 LLM 配置，恢复沿用服务端默认配置')
   }
 
   const handleDecide = async (
@@ -349,25 +411,52 @@ export default function App() {
             />
           </label>
 
-          <label
-            className={`llm-toggle${useLlm ? ' is-on' : ''}`}
-            title={
-              health?.llm_configured
-                ? health.llm_mock_mode
-                  ? 'LLM 演示 Mock 模式已启用：规则未命中时触发 AI 语义兜底'
-                  : 'LLM API 已配置：规则未命中时调用大模型语义判断'
-                : '未配置 LLM_API_KEY，开启后将安全降级为规则默认判定'
-            }
-          >
-            <input
-              type="checkbox"
-              checked={useLlm}
-              onChange={(e) => setUseLlm(e.target.checked)}
-            />
-            <Bot size={15} />
-            <span>LLM 兜底</span>
-            <span className={`llm-dot ${health?.llm_configured ? 'dot-ready' : 'dot-off'}`} />
-          </label>
+          <div className="llm-control-group">
+            <label
+              className={`llm-toggle${useLlm ? ' is-on' : ''}`}
+              title={
+                isMockActive
+                  ? '离线 Mock 演示模式已就绪：规则未命中时触发 AI 语义兜底'
+                  : isLlmReady
+                    ? `LLM 已就绪（${llmConfig?.model || health?.llm_default_model || '默认模型'}）：规则未命中时调用大模型`
+                    : '尚未配置 LLM，勾选或点击右侧“配置”填写 API Key / 开启 Mock 演示'
+              }
+            >
+              <input
+                type="checkbox"
+                checked={useLlm}
+                onChange={(e) => {
+                  const checked = e.target.checked
+                  setUseLlm(checked)
+                  if (checked && !isLlmReady) {
+                    setLlmModalOpen(true)
+                  }
+                }}
+              />
+              <Bot size={15} />
+              <span>LLM 兜底</span>
+              <span
+                className={`llm-dot ${
+                  isMockActive ? 'dot-mock' : isLlmReady ? 'dot-ready' : 'dot-off'
+                }`}
+              />
+            </label>
+            <button
+              type="button"
+              className={`llm-config-btn${llmConfig ? ' has-local' : ''}`}
+              title="在浏览器中配置 LLM API Key、Base URL、模型或离线 Mock 演示模式"
+              onClick={() => setLlmModalOpen(true)}
+            >
+              <Settings size={14} />
+              <span>
+                {llmConfig?.mock_mode
+                  ? 'Mock'
+                  : llmConfig?.model
+                    ? llmConfig.model
+                    : '配置'}
+              </span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -823,6 +912,14 @@ export default function App() {
           </div>
         </div>
       )}
+      <LLMConfigModal
+        open={llmModalOpen}
+        initialConfig={llmConfig}
+        health={health}
+        onClose={() => setLlmModalOpen(false)}
+        onSave={handleSaveLlmConfig}
+        onClear={handleClearLlmConfig}
+      />
     </div>
   )
 }

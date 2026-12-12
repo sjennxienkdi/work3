@@ -1,6 +1,8 @@
 import type {
   AuditLogEntry,
   HealthStatus,
+  LLMConfig,
+  LLMTestResult,
   ManualDecision,
   ReviewItem,
   ReviewRecord,
@@ -47,10 +49,26 @@ export async function fetchSampleDetail(sampleId: string): Promise<SampleMeta & 
   return handleResponse<SampleMeta & { content: string }>(res)
 }
 
-export async function submitFileReview(file: File, useLlm: boolean): Promise<ReviewRecord> {
+export async function testLlmConnection(llmConfig: LLMConfig): Promise<LLMTestResult> {
+  const res = await fetch(`${API_BASE}/llm/test`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(llmConfig),
+  })
+  return handleResponse<LLMTestResult>(res)
+}
+
+export async function submitFileReview(
+  file: File,
+  useLlm: boolean,
+  llmConfig?: LLMConfig | null,
+): Promise<ReviewRecord> {
   const form = new FormData()
   form.append('file', file)
   form.append('use_llm', String(useLlm))
+  if (useLlm && llmConfig) {
+    form.append('llm_config', JSON.stringify(llmConfig))
+  }
 
   const res = await fetch(`${API_BASE}/review`, {
     method: 'POST',
@@ -63,11 +81,21 @@ export async function submitTextReview(
   filename: string,
   content: string,
   useLlm: boolean,
+  llmConfig?: LLMConfig | null,
 ): Promise<ReviewRecord> {
+  const payload: Record<string, unknown> = {
+    filename,
+    content,
+    use_llm: useLlm,
+  }
+  if (useLlm && llmConfig) {
+    payload.llm_config = llmConfig
+  }
+
   const res = await fetch(`${API_BASE}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ filename, content, use_llm: useLlm }),
+    body: JSON.stringify(payload),
   })
   return handleResponse<ReviewRecord>(res)
 }

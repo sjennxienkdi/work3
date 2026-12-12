@@ -102,10 +102,28 @@ class ReviewRecord(BaseModel):
     audit_logs: list[AuditLogEntry] = Field(default_factory=list)
 
 
+class LLMConfigOverride(BaseModel):
+    api_key: Optional[str] = Field(default=None, max_length=256)
+    base_url: Optional[str] = Field(default=None, max_length=512)
+    model: Optional[str] = Field(default=None, max_length=128)
+    timeout: Optional[float] = Field(default=None, ge=1, le=120)
+    total_timeout: Optional[float] = Field(default=None, ge=1, le=180)
+    mock_mode: Optional[bool] = None
+
+
+class LLMTestResponse(BaseModel):
+    ok: bool
+    mode: Literal["live", "mock", "unconfigured"]
+    model: str = ""
+    latency_ms: Optional[int] = None
+    message: str
+
+
 class ReviewJsonRequest(BaseModel):
     filename: str = "contract.txt"
     content: str = Field(..., min_length=1, description="合同纯文本内容")
     use_llm: bool = False
+    llm_config: Optional[LLMConfigOverride] = None
 
 
 class UpdateItemRequest(BaseModel):

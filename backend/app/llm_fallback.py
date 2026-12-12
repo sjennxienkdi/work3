@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
 
-from .models import ReviewStatus, RuleDefinition
+from .models import LLMConfigOverride, LLMTestResponse, ReviewStatus, RuleDefinition
 
 AI_BADGE_TEXT = "AI判断，需人工复核"
 
@@ -23,21 +24,78 @@ class LLMJudgeResult:
 
 
 class LLMFallbackJudge:
-    """兼容 OpenAI Chat Completions 协议的异步/同步语义兜底算子，支持总超时预算与平滑降级。"""
+    """兼容 OpenAI Chat Completions 协议的异步/同步语义兜底算子，支持前端配置覆盖、总超时预算与平滑降级。"""
 
-    def __init__(self) -> None:
-        self.api_key = os.getenv("LLM_API_KEY", "").strip()
-        self.base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        self.model = os.getenv("LLM_MODEL", "gpt-4o-mini").strip()
-        self.timeout = float(os.getenv("LLM_TIMEOUT", "20"))
-        self.total_timeout = float(os.getenv("LLM_TOTAL_TIMEOUT", "35"))
-        self.mock_mode = os.getenv("LLM_MOCK_MODE", "").lower() in {"1", "true", "yes"}
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: Optional[float] = None,
+        total_timeout: Optional[float] = None,
+        mock_mode: Optional[bool] = None,
+    ) -> None:
+        self.api_key = (
+            os.getenv("LLM_API_KEY", "") if api_key is None else api_key
+        ).strip()
+        self.base_url = (
+            os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
+            if base_url is None
+            else base_url
+        ).strip().rstrip("/")
+        self.model = (
+            os.getenv("LLM_MODEL", "gpt-4o-mini") if model is None else model
+        ).strip()
+        self.timeout = (
+            float(os.getenv("LLM_TIMEOUT", "20")) if timeout is None else float(timeout)
+        )
+        self.total_timeout = (
+            float(os.getenv("LLM_TOTAL_TIMEOUT", "35"))
+            if total_timeout is None
+            else float(total_timeout)
+        )
+        self.mock_mode = (
+            os.getenv("LLM_MOCK_MODE", "").lower() in {"1", "true", "yes"}
+            if mock_mode is None
+            else bool(mock_mode)
+        )
+
+    def with_override(self, override: Optional[LLMConfigOverride]) -> LLMFallbackJudge:
+        """合并前端/请求级覆盖配置，仅作用于当前请求，不污染全局环境变量与持久化存储。"""
+        if override is None:
+            return self
+
+        clean_key = (override.api_key or "").strip()
+        clean_url = (override.base_url or "").strip()
+        clean_model = (override.model or "").strip()
+
+        if clean_url and not (
+            clean_url.startswith("http://") or clean_url.startswith("https://")
+        ):
+            raise ValueError("LLM Base URL 必须以 http:// 或 https:// 开头")
+
+        return LLMFallbackJudge(
+            api_key=clean_key if clean_key else self.api_key,
+            base_url=clean_url if clean_url else self.base_url,
+            model=clean_model if clean_model else self.model,
+            timeout=override.timeout if override.timeout is not None else self.timeout,
+            total_timeout=(
+                override.total_timeout
+                if override.total_timeout is not None
+                else self.total_timeout
+            ),
+            mock_mode=override.mock_mode if override.mock_mode is not None else self.mock_mode,
+        )
 
     @property
     def is_configured(self) -> bool:
         return bool(self.api_key) or self.mock_mode
 
-    def _build_request(self, rule: RuleDefinition, contract_text: str) -> tuple[dict[str, str], dict[str, Any]]:
+    def _build_request(
+        self,
+        rule: RuleDefinition,
+        contract_text: str,
+    ) -> tuple[dict[str, str], dict[str, Any]]:
         excerpt = contract_text[:6000]
         system_prompt = (
             "你是一名严谨的中国法务合同审查助手。用户会给你一条审查规则和合同正文。"
@@ -123,6 +181,70 @@ class LLMFallbackJudge:
                 return self._parse_llm_response(raw_content)
         except Exception as exc:
             return self._degrade_result(f"LLM 兜底调用失败（{type(exc).__name__}），已安全降级为需人工确认。")
+
+    async def test_connection(self) -> LLMTestResponse:
+        """测试当前 LLM 配置的连通性与鉴权有效性。"""
+        if self.mock_mode:
+            return LLMTestResponse(
+                ok=True,
+                mode="mock",
+                model="mock-legal-judge",
+                latency_ms=1,
+                message="离线 Mock 演示模式已就绪（无需 API Key，规则未命中时将模拟 AI 语义复核）。",
+            )
+
+        if not self.api_key:
+            return LLMTestResponse(
+                ok=False,
+                mode="unconfigured",
+                model=self.model,
+                message="尚未填写 API Key（且服务端环境变量未配置 LLM_API_KEY）。",
+            )
+
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=min(self.timeout, 15.0)) as client:
+                resp = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "temperature": 0,
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "请回复OK"}],
+                    },
+                )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code >= 400:
+                detail = resp.text[:180].strip()
+                return LLMTestResponse(
+                    ok=False,
+                    mode="live",
+                    model=self.model,
+                    latency_ms=latency_ms,
+                    message=f"接口返回 HTTP {resp.status_code}：{detail or '请检查 API Key、Base URL 与模型名'}",
+                )
+            data = resp.json()
+            reply = str(data.get("choices", [{}])[0].get("message", {}).get("content", "")).strip()
+            return LLMTestResponse(
+                ok=True,
+                mode="live",
+                model=self.model,
+                latency_ms=latency_ms,
+                message=f"连接成功（耗时 {latency_ms}ms，模型响应：{reply or 'OK'}）。",
+            )
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return LLMTestResponse(
+                ok=False,
+                mode="live",
+                model=self.model,
+                latency_ms=latency_ms,
+                message=f"连接失败（{type(exc).__name__}）：{exc}",
+            )
 
     @staticmethod
     def _degrade_result(reason: str) -> LLMJudgeResult:
